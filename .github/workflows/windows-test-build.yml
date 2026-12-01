@@ -1,0 +1,84 @@
+name: OpenUUYC Windows tray test build
+
+on:
+  push:
+    branches: [fix/tray-startup-beta11]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-tray-test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Prepare the Windows toolchain
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt
+          rustup override set 1.95.0
+          rustc --version --verbose
+          cmake --version
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm --yes --no-progress
+            'C:\Program Files\NASM' >> $env:GITHUB_PATH
+          }
+      - name: Check formatting and run Windows tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          nasm -v
+          cargo fmt --all -- --check
+          cargo test --locked --release --all-targets --target-dir target/build-release
+      - name: Package and verify the Windows executable
+        shell: pwsh
+        run: cargo dist
+      - name: Record executable provenance
+        id: package
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $program = @(Get-ChildItem -Path target/dist -Filter 'OpenUUYC-v*-windows-x86_64.exe' -File)
+          if ($program.Count -ne 1) { throw "Expected one x86_64 package; got $($program.Count)" }
+          $sha = git rev-parse HEAD
+          if ($sha -cne $env:GITHUB_SHA) { throw 'Checkout does not match workflow commit' }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $program[0].FullName).Hash.ToLowerInvariant()
+          "$hash  $($program[0].Name)" | Set-Content -Path target/dist/SHA256SUMS -Encoding utf8
+          @{
+            file = $program[0].Name
+            sha256 = $hash
+            bytes = $program[0].Length
+            source_commit = $sha
+            source_ref = $env:GITHUB_REF
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+          } | ConvertTo-Json | Set-Content -Path target/dist/BUILD-INFO.json -Encoding utf8
+          Get-Content target/dist/BUILD-INFO.json
+          "name=$($program[0].BaseName)-$($sha.Substring(0, 12))" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            target/dist/OpenUUYC-v*-windows-x86_64.exe
+            target/dist/SHA256SUMS
+            target/dist/BUILD-INFO.json
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: Smoke-test tray behavior with the packaged GUI
+        shell: pwsh
+        run: |
+          $package = Get-ChildItem -Path target/dist -Filter 'OpenUUYC-v*-windows-x86_64.exe' -File
+          ./.github/scripts/smoke-startup-tray.ps1 -Executable $package.FullName
